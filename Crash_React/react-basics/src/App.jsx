@@ -1,18 +1,31 @@
+import { useState } from "react";
 
-const fruits=[
-  {id:'f1', name:'Mango'},
-  {id:'f2', name:'Banana'},
-  {id:'f3', name:'Passion fruit'},
-];
+function SearchBox({query, onQueryChange}){
+  return <input value={query} onChange={(e)=> onQueryChange(e.target.value)}/>
+}
 
-function App(){
+function Results({query}){
+  const fruits=['Mango', 'Banana', 'Pineapple']
+  const matches=fruits.filter((f)=>f.toLowerCase().includes(query.toLowerCase()));
+
   return (
     <ul>
-      {fruits.map((fruit)=>(
-        <li key={fruit.id}>{fruit.name}</li>
+      {matches.map((f)=>(
+        <li key={f}>{f}</li>
       ))}
     </ul>
-  )
+  );
+}
+
+function App(){
+  const [query, setQuery]=useState('');
+
+  return (
+    <>
+      <SearchBox query={query} onQueryChange={setQuery}/>
+      <Results query={query}/>
+    </>
+  );
 }
 
 export default App;

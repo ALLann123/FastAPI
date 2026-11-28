@@ -1,0 +1,198 @@
+================Interactivity================
+- Building a page that responds to what the user does.
+
+========Responding to events===========
+- To react to a click, typing or a form submission, pass a function to an event
+prop
+Example:
+***********App.jsx****************
+function App(){
+  function handleClick(){
+    alert('You clicked me');
+  }
+
+  return(
+    <button onClick={handleClick}>Click me</button>
+  );
+}
+
+export default App;
+**********************************
+- Pass the function. Don not call it
+- An inline function example:
+********************************
+
+function App(){
+  return(
+    <button onClick={()=>alert('Hi')}>Click me</button>
+  );
+}
+
+export default App;
+********************************
+- Use an inline when we want to pass an argument.
+ `<button onClick={() => removeItem(item.id)}>Delete</button>`
+
+===============Common Events============
+onClick	---> An element is clicked.
+onChange ---> The Value of an input, select or textarea changes.
+onSubmit ---> A form is submitted.
+onKeyDown ---> A key is pressed.
+
+===========The event object========
+- Your handler receives an event object
+`'<input onChange={(e) => console.log(e.target.value)} />'
+e.preventDefault()--> stops the default browser's default action such as 
+reloading the page when a form is submitted.
+e.stopPropagation()---> stop the even from reaching parent elements
+
+======State with useState=========
+- An ordinary variable is not enough to update the screen.
+********************************
+function BrokenCounter() {
+  let count = 0;
+  // The variable changes, but React does not render again.
+  return <button onClick={() => count++}>{count}</button>;
+}
+********************************
+State is a component's memory. Updating it tells React to Render again.
+********************************App.jsx*****************************
+import { useState } from "react";
+
+function App(){
+  const [count, setCount]=useState(0);
+  return(
+    <button onClick={()=> setCount(count+1)}>Clicked {count} times</button>
+  );
+}
+
+export default App;
+********************************************************************
+- Explain:
+Count  ----> The current value
+setCount ---> The function the updates it
+0 -----> The initial value, used on the first render
+
+=========Rules of Hooks=======
+useState is a Hook. Hook names start with use.
+	> Call Hooks at the top level of our component
+	> Do not call useState inside conditions, loops or event handlers.
+
+
+===========Each Component has its own state============
+- If you render <Counter/> twice, each one counts separately
+
+
+================Forms==========
+Controlled inputs
+- In a controlled input, React state holds the value
+********************************App.jsx****************************
+import { useState } from "react";
+
+function App(){
+  const [name, setName]=useState('');
+
+  return (
+    <>
+      <label htmlFor="name">Name</label>
+      <input id="name" value={name} onChange={(e)=>setName(e.target.value)} />
+      <p>You Typed: {name}</p>
+    </>
+  )
+}
+
+export default App;
+*******************************************************************
+- Text inputs, textaread and selects use "value"
+- Checkboxs use checked and e.target.checked
+- By default input values arrive as strings
+
+- One state object for several fields:
+****************************App.jsx***************************
+import { useState } from "react";
+
+function App(){
+  const [form, setForm]=useState({email:'', county:'Nairobi'});
+
+  function handleChange(e){
+    const {name, value}=e.target;
+    setForm({...form, [name]: value});
+  }
+
+  function handleSubmit(e){
+    e.preventDefault();
+    console.log(form);
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input type="email" name="email" value={form.email} onChange={handleChange}/>
+      <select name="county" value={form.county} onChange={handleChange}>
+        <option>Nairbi</option>
+        <option>Mombasa</option>
+        <option>Kisumu</option>
+      </select>
+
+      <button type="submit">Sign Up</button>
+    </form>
+  );
+}
+
+export default App;
+**************************************************************
+
+
+===========Shairing State between Components=============
+- Data Flows down through props. When two components need the same data:
+	1. Move the state to their closest common parent. This is called lifting state
+up
+	2. Pass the value down as a prop
+	3. Pass down a function so that a child can ask for a change
+
+*************************************App.jsx**************************
+import { useState } from "react";
+
+function SearchBox({query, onQueryChange}){
+  return <input value={query} onChange={(e)=> onQueryChange(e.target.value)}/>
+}
+
+function Results({query}){
+  const fruits=['Mango', 'Banana', 'Pineapple']
+  const matches=fruits.filter((f)=>f.toLowerCase().includes(query.toLowerCase()));
+
+  return (
+    <ul>
+      {matches.map((f)=>(
+        <li key={f}>{f}</li>
+      ))}
+    </ul>
+  );
+}
+
+function App(){
+  const [query, setQuery]=useState('');
+
+  return (
+    <>
+      <SearchBox query={query} onQueryChange={setQuery}/>
+      <Results query={query}/>
+    </>
+  );
+}
+
+export default App;
+******************************************************************************
+
+
+=======================Project====================
+App                    ← owns expenses and filter
+├── Summary            ← shows totals
+├── ExpenseForm        ← owns the form fields and error message
+├── CategoryFilter     ← changes the filter
+└── ExpenseList
+    └── ExpenseItem    ← has a delete button
+- Build the app the user can add expenses, delete them, filter by category and see
+totals.
+Skills: events, useState, array updates, controlled forms, validation, derived values
+and lifting state up.
+
