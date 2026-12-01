@@ -1,0 +1,146 @@
+=================Tagmetry==================
+- QR code tracking.
+- Dynamic QR Code marketing and analytics SaaS that helps businesses understand
+what happens after someone scans their QR code.
+N/B: A free QR generator creates a code while Tagmetry helps a business measure
+the results of using that code
+- B2B SaaS. Customers pay for that.
+	Create--> Track--> Understand
+1.Platform where businesses create QR Codes
+2.Distributes them across physical locations and marketing materials
+3.See how people interact with them
+
+=======Use Case========
+- Imagine a restaurant
+- Puts QR codes on:
+	> Tables for digital menus
+	> Flyers for promotional offers
+	> Posters for special events
+	> Receipts for customer feedback
+- The owner wants to know:
+1. How many people scanned each QR code?
+2. Which table generated the most scans?
+3. What days and times generate the most engagements?
+4. Which marketing campaign performed best? Flyer/online QR distribution
+5. Are customers actually interacting with the promotions?
+
+N/B: Setup different QRs for Different things.
+
+==========Version 1==================
+User Accounts		Register and Log in
+QR generator		Generate QR codes
+Dynamic QR codes	Change destination without reprinting
+Campaign management	Organize codes into campaigns
+Scan tracking		Count visits through the redirect
+Analytics dashboard	Show total and daily scans
+Download QR		PNG and SVG downloads
+QR Management		Edit, Pause and Delete codes
+
+N/B: Most important feature is dynamic QR generation
+> Receives the request
+> Records the scan event
+> Redirects the visitor to the restaurant's menu
+> The dashboard updates its analytics
+
+- Restaurant changes destination at any time without changing the printed
+QR code.
+Analytics Dashboard:
+Scans, Campains, Devices, Trends
+
+
+
+==========Version 2: Paid Features=============
+- Unique versus total scans
+- Country, and city level estimates
+- Device and browser breakdowns
+- Scan activity by hour and day
+- Campaig comparisons
+- CSV and PDF reports
+- Custom QR code colrs and Logos
+- Email reports
+N/B: Location should initially use approximate IP-derived geography.
+
+
+==========Version 3: Advanced features=======
+- Differentiate the product:
+> White-label dashboards for marketing agencies
+> Custom branded QR domains
+> Bulk QR code generation
+> Team accounts
+> API access and Webhooks
+> Google Analytics integration
+> Customer-specific campaign reports
+
+
+===========Technology and Architecture============
+- FastAPI for the backend
+	> Python qrcode + Pillow
+	> PostgresSQL/Supabase
+- React + Tailwind CSS for Dashboard and user interface
+
+
+===========5. How I would structure the database================
+We need four main tables initially:
+Table	Important fields
+users	id, email, password_hash, plan
+qr_codes	id, user_id, name, short_code, destination_url, status
+campaigns	id, user_id, name, description
+scan_events	id, qr_code_id, scanned_at, country, city, device
+
+A scan should be recorded before redirecting the visitor.
+For privacy, we should avoid storing raw IP addresses indefinitely. We 
+can derive approximate geographic information and discard or anonymize 
+the IP, subject to the applicable privacy requirements.
+
+=============Dashboard=============
+- Visible:
+> Total scans
+> Unique scans
+> Most popular QR codes
+> Scan activity over time
+> Top-performing campaigns
+- Business owner should understand campaign performance within seconds.
+
+=============First Paying Customers=========
+- Restaurants and hospitality(Digital menus, table QR codes, offers and customer feedback)
+- Marketing agencies and freelancers(Retailers, shop, events, salons and service businesses)
+- General small businesses
+
+=====Sell where======
+- Locally in Kenya first
+
+=======Packages=========
+- In Kenya, detect location by IP and do the conversations to ksh and trigger
+daraja API by Safaricom.
+- Free
+$0
+For trying the product
+- 3 dynamic QR codes
+- Basic scan counts
+- 7-day analytics history
+- ScanTrack branding
+
+
+Starter
+Recommended
+
+$5/month
+- 20 dynamic QR codes
+- Unlimited campaign creation
+- 90-day analytics history
+- Country and device analytics
+- PNG and SVG downloads
+
+
+Pro
+$15/month
+- 100 dynamic QR codes
+- Advanced analytics
+- CSV exports
+- Custom branding
+- Campaign comparisons
+- Email reports
+
+Example of a similar platform:
+	https://bitly.com/
+
