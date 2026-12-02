@@ -1,0 +1,886 @@
+=========German App=============
+- API that can:
+1. Speak German text aloud(Piper)
+2. translate German to ENglish(Argos)
+3. read text out of an image(Tesseract)
+4. turn spoken German into text(Vosk or Whisper)
+5. chain these into two "combined" features.
+
+
+========Big Idea==========
+- A web app splits functionalities into two:
+React(Browser)---> HTTP Request---> FastAPI(Server)
+mic, speakers, buttons<---Response --- models and logic
+> The browser records audio, shows text and plays sound
+> The server loads the models and does the heavy work
+
+- Organise code in two layers:
+	services/: does the work, knows nothing about the web.
+	routers/: handles the web request, calls a service, returns the response
+
+=========Checklist===========
+- Piper voices inthe backend directory
+- Vosk models have been loaded.
+- Make sure you have Argos.
+***************************for Argos Setup********************************
+import argostranslate.package
+
+argostranslate.package.update_package_index()
+packages = argostranslate.package.get_available_packages()
+pkg = next(p for p in packages if p.from_code == "de" and p.to_code == "en")
+argostranslate.package.install_from_path(pkg.download())
+***************************************************************************
+- Backend:
+	cmd>> mkdir backend
+Structure:
+backend/
+├── venv/
+├── piper_voices/
+│   ├── de_DE-thorsten-medium.onnx
+│   └── de_DE-thorsten-medium.onnx.json
+├── vosk-model-small-de-0.15/
+└── requirements.txt
+
+
+=========Step 1: A "hello" endpoint========
+- Prove FastAPI runs:
+Create:
+*******************main.py******************************
+#!/usr/bin/python3
+from fastapi import FastAPI
+import uvicorn
+
+# the app object is the whole api
+app=FastAPI()
+
+# @app.get("/health") means: "when someone sends GET /heath, run this function"
+@app.get("/health")
+def health():
+    # Python dicts become JSONN automatically
+    return {"status":"ok"}
+
+# start our server
+if __name__=="__main__":
+    #start our server
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+********************************************************
+- Run:
+	cmd>> python main.py
+Go to built test page to test endpoint `http://127.0.0.1:8000/docs`
+- Status code should be a 200🚀🎉
+
+
+==========Step 2: Settings, Schemas and translation============
+- Is the simplest feature, so it's good first win. It also teaches the service/router
+pattern that every later step repeats
+- All settings in one place:
+*******************config.py****************************
+#!/usr/bin/python3
+import os
+from dotenv import load_dotenv
+
+# Read the .env file and put its value into os.environ
+load_dotenv(override=True)
+
+
+# ----------Piper(text-to-speech)-------------
+PIPER_MODEL=os.environ.get(
+    "PIPER_MODEL_PATH", "piper_voices/de_DE-thorsten-medium.onnx"
+)
+
+SPEECH_SPEED=1.20
+NOISE_SCALE=0.667
+NOISE_W_SCALE=0.8
+VOLUME=2.0
+
+
+#-----------------vOSK---------------
+VOSK_MODEL_PATH=os.environ.get("VOSK_MODEL_PATH", "vosk-model-small-de-0.15")
+VOSK_SAMPLE_RATE=16000
+
+
+#------------Whisper on Colab(Optional)-----------------
+WHISPER_URL=os.environ.get("WHISPER_URL", "").rstrip("/")
+WHISPER_API_KEY=os.environ.get("WHISPER_API_KEY", "")
+
+#---------------------Tesseract----------------
+DEFAULT_OCR_LANG="eng+deu+swa"
+********************************************************
+
+- Describe the JSON:
+*******************schemas.py***************************
+#!/usr/bin/python3
+from pydantic import BaseModel, Field
+
+class TextRequest(BaseModel):
+    # "..." means required. Empty or huge text is rejected
+    text: str=Field(..., min_length=1, max_length=2000)
+
+class TranslateResponse(BaseModel):
+    german: str
+    english: str
+********************************************************
+- A schema is a contract: "requests look like this, responses look like that."
+FastAPI checks it for you and shows it in /docs.
+
+- Make a folder:
+	cmd>> mkdir services
+- Create an empty file inside it services/__init__.py:
+	cmd>> touch __init__.py
+Marks the directory as importable code.
+services/translate.py ---> handles translation using argos
+*******************translate.py*************************
+#!/usr/bin/python3
+import argostranslate.translate
+
+# start empty; load_translator() fills it in
+_translator=None
+
+def load_translator()-> None:
+    """Find the installed German and English packs and prepare a translator"""
+    global _translator
+
+    installed=argostranslate.translate.get_installed_languages()
+
+    german = next((l for l in installed if l.code == "de"), None)
+    english = next((l for l in installed if l.code == "en"), None)
+
+    if german is None or english is None:
+        raise RuntimeError("Install the German and ENglish Argos language translation")
+
+    _translator=german.get_translation(english)
+
+    # first translation is slow, so do a throwaway one now("warm up")
+    _translator.translate("kekse")
+
+def is_loaded()->bool:
+    return _translator is not None
+
+def translate_to_english(text:str)-> str:
+    if _translator is None:
+        raise RuntimeError("Translator is not loaded")
+
+    if not text or not text.strip():
+        return ""
+
+    return _translator.translate(text)
+********************************************************
+- load_translator() is separate: loading a model takes seconds.
+We do it once when server starts
+- _global_translator allows us to store the modle in the module-level variable
+N/B: Services know nothing about the web. Does the manual work of loading models
+
+- The router: routers/translate.py
+Create __init__.py
+*******************translate.py*************************
+#!/usr/bin/python3
+from fastapi import APIRouter, HTTPException
+from schemas import TextRequest, TranslateResponse
+from services import translate
+
+
+router=APIRouter(tags=["Translation"])
+
+@router.post("/translate", response_model=TranslateResponse)
+def translate_text(request: TextRequest):
+    try:
+        english=translate.translate_to_english(request.text)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return TranslateResponse(german=request.text, english=english)
+********************************************************
+- Explanation:
+	`@router.post`--> this endpoint receives data, so its a POST request
+	request: TextRequest--> FastAPI reads the JSON body and validates it
+	HTTPException(503)--> "service unavailable". The error reaches the client as a
+			clean message not a crash
+- The function uses plain def, not async def.  FastAPI runs it in a worker
+thread, so slow model calls don't freeze the server.
+
+- Now update the main of our program
+*******************main.py******************************
+#!/usr/bin/python3
+from fastapi import FastAPI
+import uvicorn
+from contextlib import asynccontextmanager
+from routers import translate
+from services import translate as translate_service
+
+# Code before `yield` runs at startup, code after it at shutdown
+@asynccontextmanager
+async def lifespan(app:FastAPI):
+    print("Loading Argos translator....")
+    translate_service.load_translator()
+    print("Translator ready")
+    yield
+
+# the app object is the whole api
+app=FastAPI(title="German Learning API", lifespan=lifespan)
+
+# plug our router
+app.include_router(translate.router)
+
+# @app.get("/health") means: "when someone sends GET /heath, run this function"
+@app.get("/health")
+def health():
+    # Python dicts become JSONN automatically
+    return {"status":"ok"}
+
+# start our server
+if __name__=="__main__":
+    #start our server
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+********************************************************
+- We want to load the Argos model immediately the server is up
+N/B: Because both our programs in services/ and routers/ have the same name
+translate.py we name our import as "translate_service"
+- Check yourself: in /docs, open POST/translate click Try it out and send.
+- Testing:
+<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+{
+  "german": "Guten Tag! Deine hund ist brav und alt. Meine katze ist sehr gut.",
+  "english": "Good afternoon! Your dog is good and old. My cat is very good."
+}
+>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+
+============Step 3: Text to Speech(Piper)============
+- The user types German text and hears the pronunciation
+- A server can't use the user's speakers, so we build a WAV file in memory
+and send the bytes back.
+- services/tts.py
+*******************tts.py******************************
+#!/usr/bin/python3
+import io
+import wave
+import numpy as np
+from piper import PiperVoice
+from piper.config import SynthesisConfig
+import config
+
+_voice=None
+_syn_config=None
+
+def load_voice()-> None:
+    global _voice, _syn_config
+    _voice=PiperVoice.load(config.PIPER_MODEL_PATH)
+    _syn_config=SynthesisConfig(
+        length_scale=config.SPEECH_SPEED,
+        noise_scale=config.NOISE_SCALE,
+        noise_w_scale=config.NOISE_W_SCALE,
+        volume=config.VOLUME,
+    )
+
+def is_loaded()->bool:
+    return _voice is not None
+
+def synthesize_wav(text: str)-> bytes:
+    if _voice is None:
+        raise RuntimeError("Piper voice is not loaded")
+
+    if not text or not text.strip():
+        raise ValueError("Text is empty")
+
+    # Piper yields the audio in small chunks. Collect them all
+    chunks=[]
+    for chunk in _voice.synthesize(text, syn_config=_syn_config):
+        chunks.append(np.frombuffer(chunk.audio_int16_bytes, dtype=np.int16))
+
+    audio=np.concatenate(chunks)
+
+    # Wrap the raw samples in a WAV container, held in memory
+    buffer=io.BytesIO()
+
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)        #mono
+        wav_file.setsampwidth(2)        #16-bit=2bytes
+        wav_file.setframerate(_voice.config.sample_rate)
+        wav_file.writeframes(audio.tobytes())
+
+    return buffer.getvalue()
+********************************************************
+Concepts:
+> io.BytesIO(): is a fake file that lives in RAM. We never touch the disk.
+> A WAV file is a raw samples plus a small header(channels, sample rate)
+Without a header browser can't play it.
+> import config gives us the settings from Step 2.
+
+- routers/tts.py
+- routers: handles the web request, calls the service and returns response.
+*********************tts.py**************************
+#!/usr/bin/python3
+from fastapi import APIRouter, HTTPException, Response
+from schemas import TextRequest
+from services import tts
+
+
+router=APIRouter(tags=["Text to Speech"])
+
+
+@router.post("/tts", response_class=Response)
+def text_to_speech(request: TextRequest):
+    try:
+        wav_bytes=tts.synthesize_wav(request.text)
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    
+    return Response(content=wav_bytes, media_type="audio/wav")
+*****************************************************
+N/B: media_type="audio/wav" tells the browser 'this is audio, not text'.
+
+- Update the main part of our program:
+*********************main.py*************************
+#!/usr/bin/python3
+from fastapi import FastAPI
+import uvicorn
+from contextlib import asynccontextmanager
+from routers import translate, tts
+from services import translate as translate_service
+from services import tts as tts_service
+
+# Code before `yield` runs at startup, code after it at shutdown
+@asynccontextmanager
+async def lifespan(app:FastAPI):
+    print("Loading Argos translator....")
+    translate_service.load_translator()
+    print("Translator ready")
+    yield
+
+# the app object is the whole api
+app=FastAPI(title="German Learning API", lifespan=lifespan)
+
+# plug our router
+app.include_router(translate.router)
+app.include_router(tts.router)
+
+# @app.get("/health") means: "when someone sends GET /heath, run this function"
+@app.get("/health")
+def health():
+    # Python dicts become JSONN automatically
+    return {
+        "translate":translate_service.is_loaded(),
+        "tts":tts_service.is_loaded(),
+    }
+
+# start our server
+if __name__=="__main__":
+    #start our server
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+*****************************************************
+- Check is:
+	/docs and /tts
+Shows the response as downloadable file, which is fine.
+- Use terminal to test this:
+<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+cmd>> curl -X POST http://127.0.0.1:8000/tts \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Guten Morgen! Wo ist deine hund?"}' \
+  --output hello.wav
+>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+On windows:
+cmd>> curl -X POST http://127.0.0.1:8000/tts -H "Content-Type: application/json" -d "{\"text\":\"Guten Morgen! Wo ist deine hund?\"}" --output hello.wav
+- If the voice has an issue lower Volume in config.py
+
+
+
+==============Step 4: OCR(image-to-text)==============
+- Upload a photo of German text and get the text back.
+- services/ocr.py
+*********************ocr.py**************************
+#!/usr/bin/python3
+import cv2
+import numpy as np
+import pytesseract
+import config
+
+
+def extract_text(image_bytes: bytes, lang: str=config.DEFAULT_OCR_LANG)->str:
+    # 1. Raw bytes--> numpy array --> OpenCV image
+    array=np.frombuffer(image_bytes, dtype=np.uint8)
+
+    image=cv2.imdecode(array, cv2.IMREAD_COLOR)
+
+    if image is None: # bytes weren't a valid image
+        raise ValueError("Could not read the image")
+
+    # 2. Greyscale: colour only adds noise
+    gray=cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    # 3. Threshold: brighter than 150-> white, else black
+    _, threshold=cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
+
+    # 4. Tesseract reads the cleaned image
+    return pytesseract.image_to_string(threshold, lang=lang).strip()
+*****************************************************
+- We can set config.py the lang to expect "deu" German only for accuracy.
+- Strip removes blank lines at the end.
+
+- OcrResponse to schemas.py-----> data validation file
+*********************schemas.py**********************
+class OcrResponse(BaseModel):
+    text: str
+*****************************************************
+
+- Add routers/ocr.py
+*********************ocr.py**************************
+#!/usr/bin/python3
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+import config
+from schemas import OcrResponse
+from services import ocr
+
+router=APIRouter(tags=["OCR"])
+
+@router.post("/ocr", response_model=OcrResponse)
+def image_to_text(
+    file:UploadFile=File(...),      #the uploaded file
+    lang:str=Form(config.DEFAULT_OCR_LANG)  #optional form field
+):
+    if not(file.content_type or "").startswith("image/"):
+        raise HTTPException(status_code=400, detail="Please upload an image")
+
+    image_bytes=file.file.read()
+
+    try:
+        text=ocr.extract_text(image_bytes, lang=lang)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"OCR Faile: {e}")
+
+    return OcrResponse(text=text)
+*****************************************************
+- File uploads use form data, not JSON. Thats why we use File and Form here
+instead of a schema. Requires "python-multipart" lib
+- Plug to main:
+*********************main.py*************************
+from routers import ocr, translate, tts       # add ocr
+...
+app.include_router(ocr.router)
+*****************************************************
+- OCR needs no startup loading since Tesseract is a separate program.
+- Test endpoint:
+	http://127.0.0.1:8000/docs#/OCR/image_to_text_ocr_post
+Upload an image and execute to get:
+{
+  "text": "Ich bin Allan. Ich Konme aus Berlin.\nDeine bruder ist lustig. Meine Frau\nist sehr alt."
+}
+
+
+
+===============step 5: Speech-to-text=====================
+	(Vosk and Sherpa-onnx)
+- We want the backend to run on your computer with no internet connection.
+- Upload a recording and get German text.
+- Vosk is the default and user can pick another engine per request
+- We need to convert the audios to 16kHz mono audio using ffmpeg.
+- Packages
+	cmd>> uv pip install sherpa-onnx huggingface_hub
+
+- Browser records the audio.
+	services/audio_utils.py
+*********************audio_utils.py******************
+#!/usr/bin/python3
+import subprocess
+
+def _run_ffmpeg(audio_bytes: bytes, output_args:list[str])->bytes:
+    command=["ffmpeg", "-i", "pipe:0", *output_args, "pipe:1", "-loglevel", "error"]
+
+    try:
+        result=subprocess.run(
+            command, input=audio_bytes, capture_output=True,check=True
+        )
+
+    except FileNotFoundError:
+        raise RuntimeError("ffmpeg is not installed or not on your PATH")
+
+    except subprocess.CalledProcessError as e:
+        raise ValueError(f"Could not read audio: {e.stderr.decode(errors='ignore')}")
+
+    return result.stdout
+
+def to_pcm_16k_mono(audio_bytes: bytes) -> bytes:
+    """Any audio -> raw 16-bit, 16 kHz, mono samples (for Vosk and sherpa)."""
+    return _run_ffmpeg(audio_bytes, ["-f", "s16le", "-acodec", "pcm_s16le",
+                                     "-ar", "16000", "-ac", "1"])
+*****************************************************
+- Hand the ffmpeg bytes and take the converted bytes back with no temp files
+
+- Config.py: Add sherpa settings
+*******************config.py*************************
+	....
+SHERPA_REPO_ID = os.environ.get(
+    "SHERPA_REPO_ID", "csukuangfj/sherpa-onnx-streaming-zipformer-de-kroko-2025-08-06"
+)
+SHERPA_SAMPLE_RATE = 16000   # the model expects 16 kHz mono
+SHERPA_NUM_THREADS = int(os.environ.get("SHERPA_NUM_THREADS", "4"))
+	....
+*****************************************************
+- SHERPA_REPO_ID: is the models address on Hugging Face
+- SHERPA_NUM_THREADS: how many CPU cores it may use.
+- int()needed because environment variables are always text
+
+- services/transcribe_vosk.py
+*********************transcribe_vosk.py**************
+#!/usr/bin/python3
+import json
+from vosk import KaldiRecognizer, Model
+import config
+from services.audio_utils import to_pcm_16k_mono
+
+
+_model=None
+
+def load_model()-> None:
+    global _model
+    try:
+        _model=Model(config.VOSK_MODEL_PATH)
+    except Exception as e:
+        raise RuntimeError(
+            f"Download the Vosk model and unpack it as '{config.VOSK_MODEL_PATH}'"
+        ) from e
+
+def is_loaded()-> bool:
+    return _model is not None
+
+def transcribe(audio_bytes:bytes)-> str:
+    if _model is None:
+        raise RuntimeError("Vosk model is not loaded")
+
+    pcm=to_pcm_16k_mono(audio_bytes)
+
+    # One recognizer per request)(Stores the state of ONE transcription)
+    # The heavy model is shared
+    recognizer=KaldiRecognizer(_model, config.VOSK_SAMPLE_RATE)
+
+    pieces=[]
+    block=8000
+    for start in range(0, len(pcm), block):
+        # True means "a full phrase was finished"
+        if recognizer.AcceptWaveform(pcm[start:start + block]):
+            text = json.loads(recognizer.Result()).get("text", "")
+            if text:
+                pieces.append(text)
+
+    # Whatever is left a the end of the recording
+    final=json.loads(recognizer.FinalResult()).get("text", "")
+    if final:
+        pieces.append(final)
+
+    return " ".join(pieces).strip()
+*****************************************************
+
+-services/transcribe_sherpa.py
+*********************transcribe_sherpa.py**************************
+import threading
+from pathlib import Path
+
+import numpy as np
+import sherpa_onnx
+from huggingface_hub import snapshot_download
+
+import config
+from services.audio_utils import to_pcm_16k_mono
+
+_recognizer = None
+
+# The recognizer is shared by all requests. A lock makes sure two requests
+# never decode at the exact same moment (the safe, beginner-friendly choice).
+_lock = threading.Lock()
+
+
+def load_model() -> None:
+    """Download (first run only) and load the model ONCE at startup."""
+    global _recognizer
+
+    # snapshot_download saves the files in a cache folder and returns its path.
+    # On later runs it finds them there and does not download again.
+    model_dir = Path(
+        snapshot_download(
+            config.SHERPA_REPO_ID,
+            allow_patterns=["*.onnx", "tokens.txt"],
+        )
+    )
+
+    _recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+        tokens=str(model_dir / "tokens.txt"),
+        encoder=str(model_dir / "encoder.onnx"),
+        decoder=str(model_dir / "decoder.onnx"),
+        joiner=str(model_dir / "joiner.onnx"),
+        num_threads=config.SHERPA_NUM_THREADS,
+        sample_rate=config.SHERPA_SAMPLE_RATE,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        provider="cpu",
+        # We always process a whole recording, so no endpoint detection.
+        enable_endpoint_detection=False,
+    )
+
+
+def is_loaded() -> bool:
+    return _recognizer is not None
+
+
+def _decode_ready(stream) -> None:
+    """Keep decoding while the recognizer has enough audio to work on."""
+    while _recognizer.is_ready(stream):
+        _recognizer.decode_stream(stream)
+
+
+def _result_text(stream) -> str:
+    # Newer sherpa-onnx returns a str, older versions return an object with .text
+    result = _recognizer.get_result(stream)
+    return (result if isinstance(result, str) else result.text).strip()
+
+
+def transcribe(audio_bytes: bytes) -> str:
+    if _recognizer is None:
+        raise RuntimeError("sherpa-onnx model is not loaded")
+
+    # 1. Any format -> raw 16 kHz mono 16-bit bytes (same helper Vosk uses)
+    pcm = to_pcm_16k_mono(audio_bytes)
+
+    # 2. sherpa wants floats between -1.0 and 1.0, not 16-bit integers.
+    #    int16 ranges from -32768 to 32767, so dividing by 32768 rescales it.
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+    with _lock:
+        # A stream holds the state of ONE transcription (like a Vosk recognizer)
+        stream = _recognizer.create_stream()
+        stream.accept_waveform(config.SHERPA_SAMPLE_RATE, samples)
+
+        # Add a little silence at the end so the LAST word is emitted
+        tail = np.zeros(int(0.66 * config.SHERPA_SAMPLE_RATE), dtype=np.float32)
+        stream.accept_waveform(config.SHERPA_SAMPLE_RATE, tail)
+
+        stream.input_finished()   # "no more audio is coming"
+        _decode_ready(stream)
+        return _result_text(stream)
+*****************************************************
+
+
+- Switchboard
+services/transcribe.py
+*******************transcribe.py*************************
+#!/usr/bin/python3
+from services import transcribe_sherpa, transcribe_vosk
+
+DEFAULT_ENGINE="vosk"
+ENGINES=("vosk", "sherpa")
+
+def transcribe(audio_bytes: bytes, engine: str=DEFAULT_ENGINE)->str:
+    if engine=="vosk":
+        return transcribe_vosk.transcribe(audio_bytes)
+
+    if engine=="sherpa":
+        return transcribe_sherpa.transcribe(audio_bytes)
+
+    raise ValueError(f"Unknow engine '{engine};, Choose from {ENGINES}")
+*********************************************************
+- Routers call this one function. To add or remove an engine later, you only
+touch this file and the engines own service. Thats how removing Whisper took
+only few lines here
+
+
+- schemas.py(Data validation)
+Add:
+******************schemas.py*************************
+	.......
+class TranscribeResponse(BaseModel):
+    engine:str
+    text:str
+*********************************************************
+
+- Our router we add the transcribe.py which will decide which block of
+code to run.
+routers/transcribe.py
+*******************transcribe.py*************************
+#!/usr/bin/python3
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+
+from schemas import TranscribeResponse
+from services import transcribe
+
+router=APIRouter(tags=["Speech to text"])
+
+
+@router.post("/transcribe", response_model=TranscribeResponse)
+def audio_to_text(
+    file:UploadFile=File(...),
+    engine:str=Form(transcribe.DEFAULT_ENGINE), # vosk unless we want to change
+):
+    audio_bytes=file.file.read()
+
+    try:
+        text=transcribe.transcribe(audio_bytes, engine=engine)
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Transcription fialed:{e}")
+
+    return TranscribeResponse(engine=engine, text=text)
+*********************************************************
+
+- Pipeline to connect the tools we have above together
+routers/pipelines.py
+*******************pipelines.py*************************
+#!/usr/bin/python3
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+
+import config
+from schemas import PracticeResponse, ReadImageResponse
+from services import ocr, transcribe, translate
+
+# puts /pipeline in front of every route in this file
+router=APIRouter(prefix="/pipeline", tags=["Combined features"])
+
+@router.post("/read-image", response_model=ReadImageResponse)
+def read_image(
+    file: UploadFile=File(...),
+    lang:str=Form(config.DEFAULT_OCR_LANG),
+):
+    """Photo of German text-> OCR--> English translation"""
+    try:
+        german=ocr.extract_text(file.file.read(), lang=lang)
+        english=translate.translate_to_english(german)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+    return ReadImageResponse(german=german, english=english)
+
+@router.post("/practice", response_model=PracticeResponse)
+def practice(
+    file:UploadFile=File(...),
+    engine:str=Form(transcribe.DEFAULT_ENGINE)
+):
+    """Spoken German--> transcript--> English translation"""
+    try:
+        german=transcribe.transcribe(file.file.read(), engine=engine)
+        english=translate.translate_to_english(german)
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Transcription failed: {e}")
+
+    return PracticeResponse(engine=engine, german=german, english=english)
+*********************************************************
+
+- Final main.py:
+*****************************main.py********************************
+#!/usr/bin/python3
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+from contextlib import asynccontextmanager
+
+from routers import translate, tts, ocr, transcribe, pipelines
+from services import translate as translate_service
+from services import tts as tts_service
+from services import transcribe_sherpa, transcribe_vosk
+
+
+def try_load(name: str, loader)-> None:
+    """Load model; on failure warn but keep server alive"""
+    try:
+        print(f"Loading {name}....")
+        loader()
+        print(f"{name} ready")
+    except Exception as e:
+        print(f"WARNING: {name} not available: {e}")
+
+# Code before `yield` runs at startup, code after it at shutdown
+@asynccontextmanager
+async def lifespan(app:FastAPI):
+    try_load("Piper Voice", tts_service.load_voice)
+    try_load("Argos translator", translate_service.load_translator)
+    try_load("Vosk Model", transcribe_vosk.load_model)
+    try_load("Sherpa-onnx model", transcribe_sherpa.load_model)
+    yield
+
+# the app object is the whole api
+app=FastAPI(title="German Learning API", lifespan=lifespan)
+
+# CORS:
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# plug our router
+app.include_router(translate.router)
+app.include_router(tts.router)
+app.include_router(ocr.router)
+app.include_router(transcribe.router)
+app.include_router(pipelines.router)
+
+# @app.get("/health") means: "when someone sends GET /heath, run this function"
+@app.get("/health")
+def health():
+    # Python dicts become JSONN automatically
+    return {
+        "translate":translate_service.is_loaded(),
+        "tts":tts_service.is_loaded(),
+        "vosk":transcribe_vosk.is_loaded(),
+        "sherpa":transcribe_sherpa.is_loaded(),
+    }
+
+# start our server
+if __name__=="__main__":
+    #start our server
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+********************************************************************
+======Key Checks=============
+1. GET /health shows true for tts, translate, vosk and sherpa
+2. POST /pipeline/read-image with a photo of German text returns German and English
+3. POST /pipeline/practice with your voice recording and engine=sherpa returns German and English
+
+backend/
+├── main.py
+├── config.py
+├── schemas.py
+├── .env
+├── requirements.txt
+├── piper_voices/
+├── vosk-model-small-de-0.15/
+├── services/
+│   ├── __init__.py
+│   ├── tts.py
+│   ├── translate.py
+│   ├── ocr.py
+│   ├── audio_utils.py
+│   ├── transcribe_vosk.py
+│   ├── transcribe_sherpa.py      <- NEW
+│   └── transcribe.py
+└── routers/
+    ├── __init__.py
+    ├── tts.py
+    ├── translate.py
+    ├── ocr.py
+    ├── transcribe.py
+    └── pipelines.py
+
+=======================Concepts Learned=================
+- Lifespan keeps heavy models in memory, not reloaded on each request
+- Shared Model, per request state: Vosk makes a new recognizer and sherpa a
+new stream for each request while the heavy model is shated
+- Locks(threading.lock) makes concurrent requests take turns on a shared
+resource
+- Graceful failure in main: try_load turns missing model into warning instrea
+of a crash.
+
+

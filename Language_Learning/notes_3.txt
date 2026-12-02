@@ -1,0 +1,396 @@
+===============The Cafe' a Spoken Conversation with an AI waiter============
+- Practice ordering food in German
+	> AI waiter Speaks
+	> I answer aloud
+	> Conversation goes back and forth
+**********************Workflow******************************
+   1. Waiter speaks      POST /conversation/start   then   POST /tts  (Piper says it)
+   2. You press ● and answer in German
+   3. Voice -> text      POST /transcribe           (sherpa-onnx "Kroko", or Vosk)
+   4. Waiter answers     POST /conversation/reply   (asks the LLM, translates both sides)
+   5. Waiter speaks      POST /tts                  ...and we are back at step 2
+***************************************************************
+N/B: React never talks to the LLM, it just talks to the backend.
+
+======What we re-use==========
+Waiter's Voice: POST /tts(Piper)
+My voice to text: POST /transcribe(sherpa-onnx or Vosk)
+English translation: Argos(services/translate.py)
+Microphone:  useRecorder hook
+
+=============Backend==============
+===Step 1: Understand(and test) your LLM server=====
+- Facts about your LLM script decide how we build everything
+	1. Accepts only ONE message
+	2. It has no memory-> Each message triggers a new conversation
+Fix in backend by sending whole chat as text
+
+=======Step 2: Settings========
+1. Config.py: add the waiter block
+****************config.py********************************
+#!/usr/bin/python3
+import os
+from dotenv import load_dotenv
+
+# Read the .env file and put its value into os.environ
+load_dotenv(override=True)
+
+
+# ----------Piper(text-to-speech)-------------
+PIPER_MODEL_PATH=os.environ.get(
+    "PIPER_MODEL_PATH", "piper_voices/de_DE-thorsten-medium.onnx"
+)
+
+SPEECH_SPEED = 1.20
+NOISE_SCALE = 0.667
+NOISE_W_SCALE = 0.8
+VOLUME = 1.0
+
+
+#-----------------vOSK---------------
+VOSK_MODEL_PATH=os.environ.get("VOSK_MODEL_PATH", "vosk-model-small-de-0.15")
+VOSK_SAMPLE_RATE=16000
+
+
+#------------Sherpa-onnx(Kroko German)----------------
+SHERPA_REPO_ID = os.environ.get(
+    "SHERPA_REPO_ID", "csukuangfj/sherpa-onnx-streaming-zipformer-de-kroko-2025-08-06"
+)
+SHERPA_SAMPLE_RATE = 16000   # the model expects 16 kHz mono
+SHERPA_NUM_THREADS = int(os.environ.get("SHERPA_NUM_THREADS", "4"))
+
+#---------------------Tesseract----------------
+DEFAULT_OCR_LANG="deu"
+
+#------------Waiter AI(The llm running on ANOTHER device)-----------
+# Addrss of machine running our model
+LLM_BASE_URL=os.environ.get("LLM_BASE_URL", "http://192.168.1.100:8000").rstrip("/")
+
+# Which endpoint of that server to call: "/coffee(cafe waiter)"
+LLM_CHAT_PATH=os.environ.get("LLM_CHAT_PATH", "/coffee")
+LLM_TIMEOUT=int(os.environ.get("LLM_TIMEOUT", "90")) # seconds to wait for an answer
+LLM_MAX_HISTORY=8  # how many earlier lines we send(small model forget long chats)
+# The first thing the waiter says. Fixed text, so it appears instantly
+WAITER_GREETING="Guten Tag! Willkommen in unserem Café. Was darf es sein?"
+*********************************************************
+
+
+=============The LLM Service================
+- services/llms.py
+- Talks to the waiter AI: the LLM runs on a separate device.
+- Our react app never contacts that device directly. 
+****************config.py********************************
+#!/usr/bin/python3
+import re
+import requests
+from urllib3.exceptions import ReadTimeoutError  # installed together with requests
+
+import config
+
+#---------Errors-----------
+# Each error carries the HTTP status code the router should answer with
+# so the router needs no if/else to decide
+class LlmError(Exception):
+    """The waiter AI failed. Base class for the errors below"""
+    status_code=502  # bad gateway: the other server gave a bad answer
+
+class LlmUnavailable(LlmError):
+    status_code=503  # cannot connect at all
+
+# -------Health------------
+class LlmTimeout(LlmError):
+    status_code=504 #connected, but the answer took too long
+
+
+#---------------Health-----------------
+def is_reachable()->bool:
+    """Quick check used by GET /health. Short timeout so /health stays fast"""
+    try:
+        # Your LLM server has GET "/" home endpoint, perfect for a ping
+        requests.get(f"{config.LLM_BASE_URL}/", timeout=1.5).raise_for_status()
+        return True
+
+    except requests.RequestException:
+        return False
+
+
+# -----------Building the prompt----------------
+def _one_line(text: str)-> str:
+    """Collapse newlines and extra spaces, so the user cannot break our format"""
+    return " ".join(text.split())
+
+def build_message(history: list[dict], message:str)-> str:
+    """Turn the conversation so far into ONE string for the LLM server.
+
+    Your LLM server only accepts a single `message`, and it forgets everything
+    between requests. It wraps what we send like this:
+
+        <SYSTEM PROMPT>
+
+        Gast: {message}
+        Kellner:
+
+    So we send the whole chat as text. The server already writes the first
+    "Gast:" itself, so OUR text must start with the guest's first words
+    WITHOUT a label, and every later line gets its own label:
+
+        Ich moechte einen Kaffee          <- becomes "Gast: Ich moechte..."
+        Kellner: Gerne! Sonst noch etwas?
+        Gast: Ja, ein Brot bitte          <- the newest line
+    """
+    #Keep only the most recent lines, then add the new guest line at the end
+    turns = [(t["role"], _one_line(t["text"])) for t in history[-config.LLM_MAX_HISTORY:]]
+    turns.append(("guest", _one_line(message)))
+
+    # The text must start with a guest line(see above), so drop leading waiter lines
+    while turns[0][0] != "guest":
+        turns.pop(0)
+
+    lines=[]
+    for index, (role, text) in enumerate(turns):
+        if index==0:
+            lines.append(text) #no label: the server adds "Gast:" in front
+        else:
+            label = "Gast" if role == "guest" else "Kellner"
+            lines.append(f"{label}:{text}")
+    return "/n".join(lines)
+
+
+#--------------Cleaning the answer---------------------
+def clean_reply(raw:str)->str:
+    """
+    Small models sometimes add 'Kellner:' or invent the guests next line
+    Keep only the waiters own words
+    """
+    text = raw.strip()
+    text = re.sub(r"^\s*Kellner\s*:\s*", "", text)           # leading "Kellner:"
+    text = re.split(r"\n\s*(?:Gast|Kellner)\s*:", text)[0]    # cut invented extra turns
+    return text.strip()
+
+
+# -------------Asking the waiter-----------------------
+def ask_waiter(history: list[dict], message:str)-> str:
+    """Send the guest's message(plus history) and return the waiter's answer"""
+    url=f"{config.LLM_BASE_URL}{config.LLM_CHAT_PATH}"
+    try:
+        respose=requests.get(
+            url,
+            params={"message":build_message(history, message)},
+            # (seconds to connect, seconds to wait for data)
+            timeout=(5, config.LLM_TIMEOUT),
+        )
+        respose.raise_for_status()
+
+    except requests.exceptions.ConnectionError as e:
+        if e.args and isinstance(e.args[0], ReadTimeoutError):
+            raise LlmTimeout("The waiter AI took long to answer")
+        raise LlmUnavailable(f"Cannot reach the waiter AI at{config.LLM_BASE_URL}")
+
+    except requests.exceptions.Timeout:
+        raise LlmTimeout("The waiter AI took too long to answer")
+    except requests.exceptions.HTTPError as e:
+        raise LlmError(f"The waiter AI returned an error {e}")
+    except requests.exceptions.RequestException as e:
+        raise LlmError(f"Request to the waiter AI failed: {e}")
+
+    # The server sends text/plain WITHOUT a charset, and `requests` would then
+    # guess Latin-1 and garble letters like ü and ß. We know it is UTF-8.
+    reply = clean_reply(response.content.decode("utf-8", errors="replace"))
+    if not reply:
+        raise LlmError("The waiter AI sent an empty answer")
+    return reply
+*********************************************************
+
+
+===========Step 4: Schemas===========
+- Top of schemas.py
+- Change the import line so it also brings Literal.
+
+****************schemas.py*******************************
+#!/usr/bin/python3
+from pydantic import BaseModel, Field
+from typing import Literal
+
+
+class TextRequest(BaseModel):
+    # "..." means required. Empty or huge text is rejected
+    text: str=Field(..., min_length=1, max_length=2000)
+
+class TranslateResponse(BaseModel):
+    german: str
+    english: str
+
+class OcrResponse(BaseModel):
+    text: str
+
+class TranscribeResponse(BaseModel):
+    engine:str
+    text:str
+
+class ReadImageResponse(BaseModel):
+    german: str
+    english: str
+
+class PracticeResponse(BaseModel):
+    engine: str
+    german: str
+    english: str
+
+#-----Restaurant conversation----------
+class ChatMessage(BaseModel):
+    """One earlier line of the conversation"""
+    role:Literal["guest", "waiter"]
+    text:str=Field(...,min_length=1, max_length=2000)
+
+class ReplyRequest(BaseModel):
+    message:str=Field(..., min_length=1, max_length=500)
+    # The chat so far. React sends it
+    history:list[ChatMessage]=Field(default_factory=list, max_length=40)
+
+class Line(BaseModel):
+    """One spoken line in both languages"""
+    german:str
+    english:str
+
+class TurnResponse(BaseModel):
+    #what the user said with its translation
+    guest:Line
+    # AI response with translation
+    waiter:Line
+*********************************************************
+- Literal["guest", "waiter"] means only those two words are allowed. Anything
+else gets 422 error automatically
+- history is sent by React every time because the backend keeps no memory
+This is called being stateless. Makes server simple and a restart never loses
+the conversation.
+- max_length limits protect the LLM from huge inputs
+
+
+=============Step 5: The router=================
+- router/conversation.py
+- Conversation with waiter AI
+turn of conversation with waiter AI
+	waiter greets		POST /conversation/start (React plays it with POST/tts)
+	user speaks		POST /transcribe	(Vosk/sherpa-onnx)
+	waiter answers		POST /conversation/reply (translates + asks the LLM)
+Sends the growing history each time to the LLM
+****************conversation.py********************************
+#!/usr/bin/python3
+from fastapi import APIRouter, HTTPException
+from FastAPI.Language_Learning.backend.services import llm
+import config
+from schemas import Line, ReplyRequest, TurnResponse
+from services import llm, translate
+
+router=APIRouter(prefix="/conversation", tags=["Restaurant conversation"])
+
+
+def to_english(text: str)->str:
+    """Translate, turning a missing model into a clean HTTP error"""
+    try:
+        return translate.translate_to_english(text)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+@router.post("/start", response_model=Line)
+def start_conversation():
+    """The waiter's opening line(fixed text, so no LLM call is needed)"""
+    german=config.WAITER_GREETING
+    return Line(german=german, english=to_english(german))
+
+@router.post("/reply", response_model=TurnResponse)
+def reply(request:ReplyRequest):
+    """The guest says something; the waiter answers"""
+    # Pydantic models-> plain dicts, whis what the service expects
+    history=[m.model_dump() for m in request.history]
+
+    # 1. Ask the LLM first: it is the slow part and if it fails we stop early
+    try:
+        waiter_german=llm.ask_waiter(history, request.message)
+
+    except llm.LlmError as e:
+        # Every LlmError knows its own status code(503, 504, 502)
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+
+    # 2. Translate both sides so the learner can check what was said
+    return TurnResponse(
+        guest=Line(german=request.message, english=to_english(request.message)),
+        waiter=Line(german=waiter_german, english=to_english(waiter_german)),
+    )
+
+***************************************************************
+
+
+==========Step 6: Plug it into main.py===============
+- Complete file
+****************main.py********************************
+#!/usr/bin/python3
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+from contextlib import asynccontextmanager
+
+from routers import conversation,translate, tts, ocr, transcribe, pipelines
+from services import translate as translate_service
+from services import tts as tts_service
+from services import transcribe_sherpa, transcribe_vosk
+from services import llm as llm_service
+
+def try_load(name: str, loader)-> None:
+    """Load model; on failure warn but keep server alive"""
+    try:
+        print(f"Loading {name}....")
+        loader()
+        print(f"{name} ready")
+    except Exception as e:
+        print(f"WARNING: {name} not available: {e}")
+
+# Code before `yield` runs at startup, code after it at shutdown
+@asynccontextmanager
+async def lifespan(app:FastAPI):
+    try_load("Piper Voice", tts_service.load_voice)
+    try_load("Argos translator", translate_service.load_translator)
+    try_load("Vosk Model", transcribe_vosk.load_model)
+    try_load("Sherpa-onnx model", transcribe_sherpa.load_model)
+    yield
+
+# the app object is the whole api
+app=FastAPI(title="German Learning API", lifespan=lifespan)
+
+# CORS:
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# plug our router
+app.include_router(translate.router)
+app.include_router(tts.router)
+app.include_router(ocr.router)
+app.include_router(transcribe.router)
+app.include_router(pipelines.router)
+app.include_router(conversation.router)
+
+# @app.get("/health") means: "when someone sends GET /heath, run this function"
+@app.get("/health")
+def health():
+    # Python dicts become JSONN automatically
+    return {
+        "translate":translate_service.is_loaded(),
+        "tts":tts_service.is_loaded(),
+        "vosk":transcribe_vosk.is_loaded(),
+        "sherpa":transcribe_sherpa.is_loaded(),
+        "llm":llm_service.is_reachable(),
+    }
+
+# start our server
+if __name__=="__main__":
+    #start our server
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+*******************************************************
+
+- Start the server running our LLM
+- Run our backend:
+	cmd>> python main.py

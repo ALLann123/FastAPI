@@ -1,0 +1,1046 @@
+================Build the React Frontend======================
+- A web called Deutsh Lab that talks to the backend from part 1.
+- Has three tabs:
+Tab 1: Type & Listen
+- Types German, hears it spoken, sees the English Translation
+	POST /tts, POST /translate
+
+Tab 2: Read an Image
+- Uploads a photo of German text, gets the text, translation and audio
+	POST /pipeline/read-image
+	(+ /tts, /translate)
+
+Tab 3: Speak
+- Records their voice, gets a transcript and translation, compares wih the
+correct pronunciation.
+	POST /pipeline/practice(+ /tts, /translate)
+
+- A row of green and red chips at the top shows which backend features are
+ready(GET /health)
+N/B: React never loads a model just sends the request to the backend.
+
+Structure:
+Backend 				Frondend
+services/ do the real work		src/api.js is the only file that talks to the server
+routers/ handle request			src/components/ draw the screen
+
+=================Crash course React============
+Component:
+- A function that returns a piece to the screen
+	function GermanCars(){....}
+
+JSX:
+- HTML looking code insided JavaScript
+	<button>Listen</button>
+
+Props:
+- Inputs a parent gives a component, like function arguments
+	<ListenButton text={german}/>
+
+State(useState):
+- A value the component remembers. Changing it redraws the component
+	const [german, setGerman]=useState("")
+
+Effect(useEffect):
+- Code that runs after drawing for example "fetch data when the page loads"
+	useEffect(()=>{...}, [])
+
+Ref(useRef)
+- A value remembered between draws that does not cause a redraw
+	the audio player, the recorder
+
+Controlled Input
+- A text box whose value lives in state
+	<textarea value={german} onChange={...}>
+
+Key
+- A label React uses to tell list items apart(and to restart a component)
+	key={tab.id}
+
+Custom hook
+- You own reusable use... function that bundles state and logic
+	useRecorder()
+
+======Create a React Application=======
+- Run the command:
+	cmd>> npm create vite@latest frontend -- --template react
+
+=====Step 1. CSS: Claude Generated--> We don't edit======
+- CSS variable --bg, --accent,.. in :root hold every colour. Change them in one
+place and the whole app changes
+- color-scheme: dark: makes scrollbars, <select> menus and the audio player
+dark too.
+- :focus-visible draws a gold ring when you tab through the page with a
+keyboard
+- @media(max-width: 520px) block adpats to phones. The last block respects people
+who turned off animations in their system settings
+
+
+====Step 2: Replace src/main.jsx=======
+****************main.jsx*******************
+import React from "react";
+import {createRoot} from "react-dom/client"
+import App from "./App.jsx";
+import "./styles.css"; //our dark theme
+
+
+createRoot(document.getElementById("root")).render(
+  //StrickMode adds extra development-time checks(it may run effects twice
+  // while developing; that is normal and does not happen in a real build)
+  <React.StrictMode>
+    <App/>
+  </React.StrictMode>
+)
+*******************************************
+- import "./styles.css" how a Vite project loads css
+- React.StrictMode: adds helpful development checks. It may run effects twice
+while you develop, which is normal.
+
+
+=======Step 3: API(src/api.js)==========
+- All server talk lives in one file, so components stay simple and easy to
+load.
+*****************api.js*******************
+//The only file that talks to our backend
+// Compinets never call fetch() themselves; they call the small function
+
+//import.meta.env to read the env file
+// if nothings is set we fall back to default uvicorn address
+const API_URL =
+    import.meta.env.VITE_API_URL || "http://localhost:8000";
+
+
+// Turn a failed response into human-readable message
+// fastAPI sends errors as JSON:{detail:"..."}or a list for 422 erros
+async function readError(response) {
+    try {
+        const body = await response.json();
+        if (typeof body.detail === "string") return body.detail;
+        if (Array.isArray(body.detail)) return body.detail.map((d) => d.msg).join(", ");
+    } catch {
+        //The body was not JSON; fall through to the generic message
+    }
+    return `Request failed(status ${response.status})`;
+}
+
+//One helper that every function below uses
+// It adds the base URL and throws an error with a friendly message
+async function request(path, options) {
+    let response;
+
+    try {
+        response = await fetch(`${API_URL}${path}`, options);
+    } catch {
+        //fetch() itself only fails when the server cannot be reached at all
+        throw new Error(`Cannot reach the backend at ${API_URL}. Is uvicorn running`)
+    }
+    if (!response.ok) {
+        throw new Error(await readError(response))
+    }
+
+    return response;
+}
+
+//Get /health->{tts:true, translate: true, vosk:true, sherpa: false}
+export async function getHealth() {
+    const response = await request("/health");
+    return response.json();
+}
+
+//POST /translate-> English String
+export async function translateText(text) {
+    const response = await request("/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }, //we are sending a JSON
+        body: JSON.stringify({ text }),
+    });
+
+    const data = await response.json();
+    //access the enlish part of the JSON(Dict) object
+    return data.english;
+}
+
+//POST /tts-> A blob(the WAV audio file)
+export async function textToSpeech(text) {
+    const response = await request("/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+    });
+    return response.blob(); //binary data not JSON
+}
+
+//POST /pipeline/read-image-> {german, english}
+//Files are sent as "form data" not JSON
+export async function readImage(file, lang = "deu") {
+    const form = new FormData();
+    form.append("file", file); //field names must match the backend Parameters
+    form.append("lang", lang);
+    const response = await request("/pipeline/read-image", {
+        method: "POST",
+        body: form, //no Content-Type header:the browser sets it for us
+    });
+
+    return response.json();
+}
+
+//POST /pipeline/practice-->{english, german, english}
+export async function practiceSpeaking(audioBlob, engine) {
+    const form = new FormData();
+    form.append("file", audioBlob, "recording.webm");
+    form.append("engine", engine);
+    const response = await request("/pipeline/practice", {
+        method: "POST",
+        body: form,
+    });
+    return response.json();
+}
+*******************************************
+- request() is a helper every function uses. Has error handling.
+- readError()pulls the error details from our FastAPI error JSON
+	remember the HTTPException(detail=...)
+- JSON vs Files:
+/translate and /tts receive JSON(JSON.stringify)
+/pipeline/.. and FormData must not set Content-Type and allow browser to handle it
+- async/await means "Wait for the servers answer, then continue. Each function
+returns a Promise. components call them with await.
+
+=======Step 4 App shell and status Chips========
+src/components/StatusBar.jsx
+**********statusBar.jsx********************
+//Small coloured chips showing which backend features are ready
+//Props(inputs from the parent):
+//  health-the object from GET /health, or null
+// error-text to show if backend cannot be reached
+// onRefresh-function to call when the user clicks refresh
+
+//which /health keys to show, and the friendly names for them
+const FEATURES=[
+    {key: "tts", label:"Voice"},
+    {key:"translate", label:"Translator"},
+    {key:"vosk", label:"Vosk"},
+    {key:"sherpa", label:"sherpa-onnx"},
+];
+
+export default function StatusBar({health, error, onRefresh}){
+    return (
+        <section className="status" aria-live="polite">
+            {/* Case 1: the backend could not be reached*/}
+            {error&&(
+                <span className="chip bad">
+                    <i className="dot"/>Backend offline
+                </span>
+            )}
+
+            {/*Case 2: still waiting for the first answer */}
+            {!error && !health && <span className="chip">Checking backend...</span>}
+
+            {/*Case 3: we have an answer, so show one chip per feature */}
+
+            {health &&
+                FEATURES.map(({key, label})=>(
+                    <span key={key} className={health[key]?"chip ok" : "chip bad"}>
+                        <i className="dot"/>{label}
+                    </span>
+                ))
+            }
+
+            <button className="link-button" onClick={onRefresh}>
+                Refresh
+            </button>
+
+            {error && <p className="status-error">{error}</p>}
+        </section>
+    );
+}
+*******************************************
+- The component only displays what it is given(health, error, onRefresh).
+It has  no state on its own.
+
+- src/App.jsx(replace the temporary one)
+*******************************************
+import { useState, useEffect } from "react";
+import { getHealth } from "./api.js";
+import StatusBar from "./components/StatusBar.jsx";
+import TextTab from "./components/TextTab.jsx";
+import ImageTab from "./components/ImageTab.jsx";
+import SpeakTab from "./components/SpeakTab.jsx";
+
+// Describing the tabs as DATA lets us build the buttons with one loop(.map)
+//instead of copy-pasting three buttons
+const TABS=[
+  {id:"text", label:"Type & Listen", icon:"✎"},
+  {id:"image", label:"Read an Image", icon:"▣"},
+  {id:"speak", label:"Speak", icon:"●"},
+];
+
+export default function App(){
+  //useState returns [currentValue, functionToChangeIt].
+  //When we call the function, React re-renders the component with the new value
+  const [activeTab, setActiveTab]=useState("text");
+  const [health, setHealth]=useState(null); //null=not checked yet
+  const [healthError, setHealthError]=useState("");
+
+  //Ask the baekend which features are ready
+  async function refreshHealth() {
+    try{
+      setHealth(await getHealth());
+      setHealthError("");
+    }catch (err){
+      setHealth(null);
+      setHealthError(err.message);
+    }
+    
+  }
+
+  //Run refreshHealth once, when the page is first loaded([]="only on mount")
+  useEffect(()=>{
+    refreshHealth();
+  }, []);
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div className="flag-stripe" aria-hidden="true"/>
+        <h1>
+          Deutsh <span>Lab</span>
+        </h1>
+        <p className="subtitle">Type it, snap it, or say it. Hear it said properly</p>
+      </header>
+
+      <StatusBar health={health} error={healthError} onRefresh={refreshHealth}/>
+
+      {/*role="tablist" / "tab" help screen readers understand this is a tab bar*/}
+      <nav className="tabs" role="tablist" aria-label="Features">
+        {TABS.map((tab)=>(
+          <button
+            key={tab.id} //React needs a unique key for items made in a loop
+            role="tab"
+            aria-selected={activeTab===tab.id}
+            className={activeTab===tab.id?"tab active":"tab"}
+            onClick={()=>setActiveTab(tab.id)}
+          >
+            <span aria-hidden="true">{tab.icon}</span>{tab.label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="panel" role="tabpanel">
+        {/*Only the active tab is drawn. '&&' means "draw this if the left side is true" */}
+        {activeTab==="text"&&<TextTab/>}
+        {activeTab==="image"&&<ImageTab/>}
+        {activeTab==="speak"&&<SpeakTab health={health}/>}
+      </main>
+
+      <footer className="footer">Runs on your own computer · Piper · Argos · Tesseract · Vosk · sherpa-onnx</footer>
+    </div>
+  )
+}
+*******************************************
+- How it works:
+useState("text")remembers which tab is open. Clicking a tab calls setActiveTab(...)
+React reDrawas and the right tab appears
+useEffect(()=>{refreshHealth();},[]) fetches /health once when the page loads.
+The empty means "run only on first draw"
+- TABS.map(...)builds the three buttons from data.key gives each a unique identity
+{activeTab==="text" && <TextTab/>} draws the component only when the condition
+is true.
+
+========Temporary stand-ins for the tabs==========
+- App.jsx imports three tabs we have not written yet. Create these small 
+stubs so the page runs
+src/components/TextTab.jsx, src/components/ImageTab.jsx and src/components/SpeakTab.jsx
+
+======Check========
+1. With backend running the chips at the top turn green(Voice, Translator, 
+Vosk, sherpa-onnx)
+2. The three tabs switch when you click them
+3. Stop the backend(ctrl+C)
+
+N/B: A red chip for one engine just means that model fails to load(see Part1:troubleshooting)
+
+
+========Step 5:Type & Listen========
+- This is the feature you asked for the first: the user types text and gets the
+pronunciation. It takes three small components.
+- src/components/ListenButton.jsx
+************ListenButton.jsx********************
+import { useEffect, useRef, useState } from "react";
+import { textToSpeech } from "../api.js";
+
+//A button that asks the backend to speak some German text and plays the result.
+//Props:
+//  text-the German text to speak
+//  label-the button text (defaults to "Listen")
+
+export default function ListenButton({text, label="Listen"}){
+    //"idle"-> "loading"(waiting for the server)-> "playing"-> back to "idle"
+    const [status, setStatus]=useState("idle");
+    const [error, setError]=useState("");
+
+    //The <Audio> object lives in a ref so we can pause it later
+    const audioRef=useRef(null);
+
+    //if this button disappears(tab changed)while playing, stop the sound
+    useEffect(()=>{
+        return ()=>audioRef.current?.pause();
+    }, [])
+
+    function stopPlaying(){
+        audioRef.current?.pause();
+        setStatus("idle");
+    }
+
+    async function  handleClick() {
+        //Clickig while playing acts as a stop button
+        if (status==="playing"){
+            stopPlaying();
+            return;
+        }
+
+        setError("");
+        setStatus("loading");
+
+        try{
+            //1. ask the backend for audio
+            const waveBlob=await textToSpeech(text); 
+            //2. Make a temporary URL for the Blob
+            const url=URL.createObjectURL(waveBlob);
+            //3. a sound player, no <audio> tag needed
+            const audio=new Audio(url);
+            audioRef.current=audio;
+
+            audio.onended=()=>{
+                setStatus("idle");
+                //free the memory used by the blob URL
+                URL.revokeObjectURL(url); 
+            };
+
+            await audio.play()
+
+            setStatus("playing");
+        } catch (err){
+            setError(err.message);
+            setStatus("idle");
+        }
+    }
+
+    //Pick the button text from the current status
+    const buttonText=
+        status==="loading"?"Preparing...":status==="playing"?"stop":`▶ ${label}`;
+    
+    return(
+        <div className="listen">
+            <button
+             className="btn primary"
+             onClick={handleClick}
+             //Disabled when there is no text, or while waiting for the server.
+            >
+                {buttonText}
+            </button>
+            {error && <p className="error">{error}</p>}
+        </div>
+    );
+}
+************************************************
+- How it works:
+1. Click "textToSpeech(text)" asks /tts for a WAV file
+2. URL.createObjectURL(blob)makes a temporary address for that in-memory
+3. new Audio(url).play()plays it. No <audio> tag is needed
+4. status moves through idle-> loading-> playing-> idle, and the button text
+and disabled state follow it
+5. useRef holds the player so a second click can stop it, and the useEffect
+cleanup stops sound if you switch tabs mid-playback
+6. URL.revokeObjectURL frees the memory when the sound ends. (Forgetting this
+is a classic memory leak).
+
+src/components/GermanCard.jsx
+********GermanCard.jsx****************************
+import { useState } from "react";
+import { translateText } from "../api.js";
+import ListenButton from "./ListenButton.jsx";
+
+/*
+ The reusable "workbench" for German text. Shows
+    an editable German text box, a listen button, a Translate Button and the English result
+
+ All three tabs use it:
+    - "Type & Listen" starts it empty
+    - "Read an Image" and "Speak" start it dilled with what the backend found
+    so the user can fix mistakes(OCR, and speech recognition are not perfect!)
+
+ Props:
+    initialGerman/initialEnglish- starting values(optional)
+    showExamples -show clickable example sentences(optional)
+*/
+
+const MAX_LENGTH=2000; //same limit as the backend's TextRequest
+
+const EXAMPLES=[
+    "Guten Morgen! Wie gehts es dir?",
+    "Ich möchte einen Kaffee, bitte.",
+    "Wo ist der Bahnhof?",
+    "Entschuldigung, sprechen Sie Englisch?",
+];
+
+export default function GermanCard({
+    initialGerman="",
+    initialEnglish="",
+    showExamples=false,
+}){
+    const [german, setGerman]=useState(initialGerman);
+    const [english, setEnglish]=useState(initialEnglish);
+    const [translating, setTranslating]=useState(false);
+    const [error, setError]=useState("");
+
+    //Runs on every keystroke in the text box
+    function handleGermanChange(event){
+        //"controlled input": React owns the value
+        setGerman(event.target.value);
+
+        // the old translation no longer matches so clear it
+        setEnglish("");
+    }
+
+    async function handleTranslate() {
+        setError("");
+        setTranslating(true);
+        try{
+            setEnglish(await translateText(german));
+        }catch(err){
+            setError(err.message);
+        } finally{
+            //'finally' runs whether it worked or failed
+            setTranslating(false);
+        }
+    }
+
+    return (
+        <div className="german-card">
+            <label className="label" htmlFor="german-text">
+                German text 
+            </label>
+
+            <textarea
+             className="textarea"
+             id="german-text"
+             value={german}
+             onChange={handleGermanChange}
+             maxLength={MAX_LENGTH}
+             rows={4}
+             placeholder="Type or paste German here..."
+             lang="de"//helps in spelling cherckers and screen readers
+            />
+
+            <div className="counter">
+                {german.length}/{MAX_LENGTH}
+            </div>
+
+            {/*Example sentences: clicking one fills the text box */}
+            {showExamples && (
+                <div className="examples">
+                    <span className="hint">Try:</span>
+
+                    {EXAMPLES.map((sentence)=>(
+                        <button
+                            key={sentence}
+                            className="chip-button"
+                            onClick={()=>{
+                                setGerman(sentence);
+                                setEnglish("");
+                            }}
+                        >
+                            {sentence}
+                        </button>
+                    ))}
+                </div>
+            )}
+            <div className="actions">
+                <ListenButton text={german}/>
+                <button
+                    className="btn"
+                    onClick={handleTranslate}
+                    disabled={!german.trim()|| translating}
+                >
+                    {translating?"Translating...":"Translate to English"}
+                </button>
+            </div>
+
+            {error && <p className="error">{error}</p>}
+
+            {/*Only show the English box once we have a translation */}
+            {english &&(
+                <div className="result">
+                    <span className="label">English</span>
+                    <p className="result-text">{english}</p>
+                </div>
+            )}
+        </div>
+    );
+}
+**************************************************
+- These is the heart of the app. All three tabs reuse it.
+- React way, built one good component, use it everywhere
+> value={german}+onChange makes a controlled input.
+> Editing the text clears the old translation, so you never
+see an English line that no longer matched
+> initialGerman/initialEnglish let other tabs open it pre-filled with what
+OCR or speech recognition found, so the user can fix mistakes
+> try / catch / finally handles errors: finally always turns the "Translating..."
+state off.
+
+
+-src/components/TextTab.jsx(replace the stub)
+**************TextTab.jsx*********************
+import GermanCard from "./GermanCard";
+
+export default function TextTab(){
+  return (
+    <section>
+      <h2>
+        Type &amp; Listen
+      </h2>
+
+      <p className="lead">
+        Write any German text and press <strong>Listen</strong>to hear it spoken.
+        Press <strong>Translate</strong> to see what it means in English
+      </p>
+
+      <GermanCard showExamples/>
+    </section>
+  );
+}
+**********************************************
+- Check:
+1. Click an example sentence. Fills the box
+2. Press Listen. You hear the German voice(button shows preparing..., then Stop,
+then Listen again).
+3. Press Translate to English. The English appears in the gold-edged box
+4. Edit the German. The English box dissapears
+5. Clear the box. Both buttons are greyed out.
+
+
+=============Step 6: Read an Image==============
+- src/components/ImageTab.jsx(replace what we had)
+*******ImageTab.jsx***************************
+import { useState, useEffect } from "react";
+import { readImage } from "../api";
+import GermanCard from "./GermanCard";
+
+/*
+Feature 2:
+  Upload a photo of German text->backend reads it(OCR) and translate it
+*/
+
+//Values must match what Tesseract understands("deu", "deu+eng", ...)
+const LANGUAGES=[
+  {value:"deu", label:"German"},
+  {value:"deu+eng", label:"German+English"},
+]
+
+export default function ImageTab(){
+  const [file, setFile]=useState(null); //the chosen image
+  const [previewUrl, setPreviewUrl]=useState(""); //temporary URL to show it
+  
+  const [lang, setLang]=useState("deu");
+  const [loading, setLoading]=useState(false);
+  const [error, setError]=useState("")
+  const [result, setResult]=useState(null);  //{german, english, id}
+  const [dragging, setDragging]=useState(false);  //highlights the drop zone
+
+  /*
+  Whenever file changes, make a preview URL. The function we return
+  is the "cleanup": frees the old URL before the next one is made
+   */
+  useEffect(()=>{
+    if(!file)return;
+    const url=URL.createObjectURL(file);
+    setPreviewUrl(url);
+    return ()=>URL.revokeObjectURL(url);
+  }, [file]);
+
+  //Shared by the file picker AND drag-and-drop
+  function chooseFile(newFile){
+    if(!newFile) return;
+    if(!newFile.type.startsWith("image/")){
+      setError("Please choose an image file(JPG, PNG,....)");
+      return;
+    }
+
+    setError("")
+    setResult(null)//forget the previous result
+    setFile(newFile);
+  }
+
+  function handleDrop(event){
+    //otherwise the browser would open the image
+    event.preventDefault();
+    setDragging(false);
+    chooseFile(event.dataTransfer.files[0]);
+  }
+
+  async function handleRead() {
+    setError("");
+    setLoading(true);
+    try{
+      const data=await readImage(file, lang);
+
+      if(!data.german){
+        setError("No text was found. Try a Sharper photo with dark text on a light background");
+        setResult(null);
+      } else{
+        //'id' changes every time, so GermanCard restarts with the new text
+        setResult({...data, id:Data.now() });
+      }
+    } catch(err){
+      setError(err.message);
+    } finally{
+      setLoading(false);
+    }
+  }
+
+  return (
+    <section>
+      <h2>Read an Image</h2>
+
+      <p className="lead">
+        Upload a photo of a German sign, menu or page. We will pull out the text, translate it, 
+        and let you hear it.
+      </p>
+
+      {/*The whole Box is <label> so clicking it opens the file picker*/}
+
+      <label
+        className={dragging?"dropzone dragging":"dropzone"}
+        onDragOver={(e)=>{
+          e.preventDefault(); //required or the browser refuses the drop
+          setDragging(true);
+        }}
+        onDragLeave={()=>setDragging(false)}
+        onDrop={handleDrop}
+      >
+        <input
+         type="file"
+         accept="image/*"
+         onChange={(e)=>chooseFile(e.target.files[0])}
+         hidden
+        />
+
+        {file?(
+          <>
+          <img src={previewUrl} alt="Your upload" className="preview"/>
+          <span className="hint">{file.name}· click to change </span>
+          </>
+        ):(
+          <>
+            <span className="drop-icon" aria-hidden="true">▣</span>
+            <strong>Drop an image here</strong>
+            <span className="hint">or click to choose a file</span>
+          </>
+        )}
+      </label>
+
+      <div className="actions">
+        <label className="inline-field">
+          <span className="label">Language in the Picture</span>
+          <select className="select" value={lang} onChange={(e)=> setLang(e.target.value)}>
+            {LANGUAGES.map((l)=>(
+            <option value={l.value} key={l.value}>
+              {l.label}
+            </option>
+            ))}
+          </select>
+        </label>
+
+        <button className="btn primary" onClick={handleRead} disabled={!file || loading}>
+          {loading?"Reading...":"Read text"}
+        </button>
+      </div>
+
+      {error && <p className="error">{error}</p>}
+
+      {/*Key trick: When the key changes, React throws the old GermanCard away 
+          and builds a fresh one, so it picks up the new initial values
+        */}
+
+      {result &&(
+        <GermanCard
+          key={result.id}
+          initialGerman={result.german}
+          initialEnglish={result.english}
+        />
+      )}
+    </section>
+  );
+}
+**********************************************
+- How it works:
+> The whole drop zone is a <label> wrapping a hidden file <input>Clicking
+on it anywhere on it opens the file picker, and the drag-and-drop handlers
+use the same choose file function.
+> Check
+
+
+==========Step 7: Speak(microphone)===========
+- src/hooks/useRecorder.js: a custom hook
+***********useRecorder.js**********************
+import { useEffect, useRef, useState } from "react"
+
+/*
+A custom hook:  a functio whose name starts with 'use' and that bundles
+React State + logic so any component can reuse it
+
+Records the mic with the browsers built-in Media recorder
+
+- const{isRecording, seconds, error, start, stop}=useRecorder()
+await start();  //asks for mic permission, starts recording
+
+const blob=await stop();  //stops, returns the recorded audio
+*/
+
+export function useRecorder() {
+    //state: values that when they change make the screen update
+    const [isRecording, setIsRecording] = useState(false)
+    const [seconds, setSeconds] = useState(0);
+    const [error, setError] = useState("")
+
+
+    //Refs: Values we neeed to REMEMBER between renders but that should NOT
+    //cause a re-render when they change(the recorder object, the audio pieces...)
+    const recorderRef = useRef(null);
+    const streamRef = useRef(null);
+    const chunksRef = useRef([]);
+    const timerRef = useRef(null);
+
+
+    //Release the microphone and stop the timer
+    function cleanup() {
+        clearInterval(timerRef.current);
+        streamRef.current?.getTracks().forEach((track) => track.stop()); // turns the mic light off
+        streamRef.current = null;
+    }
+
+    //useEffect with [] runs once on mount; the function it returns runs on unmount
+    //So if the user leaves the page mid-recording, we still free the microphone
+    useEffect(() => cleanup, []);
+
+    async function start() {
+        setError("")
+
+        try {
+            //Browser pops up "Allow microphone?"Works on localhost or https only
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            streamRef.current = stream;
+
+            const recorder = new MediaRecorder(stream);
+            chunksRef.current = [];
+
+            //The recorder hands us the audio in pieces; we collect them.
+            recorder.ondataavailable = (event) => chunksRef.current.push(event.data);
+            recorder.start();
+            recorderRef.current = recorder;
+
+            setSeconds(0);
+            setIsRecording(true);
+
+            //Tick the on-screen timer once per seconf
+            timerRef.current = setInterval(() => setSeconds((s) => s + 1), 1000);
+        } catch {
+            setError("Could not use the microphone. Please allow access and try again")
+        }
+    }
+
+    //Returns a promise that resolves with the finished audio(a Blob)
+    function stop() {
+        return new Promise((resolve) => {
+            const recorder = recorderRef.current;
+
+            if (!recorder || recorder.state === "inactive") {
+                resolve(null);
+                return;
+            }
+            //onstop fires after the last piece of audio has been delivered
+            recorder.onstop = () => {
+                const blob = new Blob(chunksRef.current, { type: recorder.mimeType });
+                cleanup();
+                setIsRecording(false);
+                resolve(blob);
+            };
+
+            recorder.stop();
+        });
+    }
+
+    return { isRecording, seconds, error, start, stop }
+}
+***********************************************
+How it works:
+- navigator.mediaDevices.getUserMedia asks the browser for the microphone.
+Only works on localhost or https.
+- MediaRecorder records and hands the audio over in pieces. Join them to
+one Blob when it stops.
+- stop() returns a Promise because the recorder finishes asynchronously
+the audio is ready inside onStop.
+- Refs hold the recorder and stream.(must survice redraws but must not trigger
+them).
+
+
+- src/components/SpeakTab.jsx
+***********SpeakTab.jsx**********************
+// src/components/SpeakTab.jsx
+// Feature 3: pronunciation practice.
+// Record yourself speaking German -> backend transcribes it (Vosk or sherpa-onnx)
+// and translates it -> you can compare with the correct pronunciation.
+//
+// Props:
+//   health - the /health object, used to grey out engines that failed to load
+
+import { useEffect, useState } from "react";
+import { practiceSpeaking } from "../api.js";
+import { useRecorder } from "../hooks/useRecorder.js";
+import GermanCard from "./GermanCard.jsx";
+
+// `id` must match the backend's engine names (and the /health keys).
+const ENGINES = [
+  { id: "vosk", label: "Vosk (light and fast)" },
+  { id: "sherpa", label: "sherpa-onnx (modern)" },
+];
+
+const MAX_SECONDS = 30; // stop automatically so recordings stay small
+
+export default function SpeakTab({ health }) {
+  const [engine, setEngine] = useState("vosk"); // Vosk is the default, like the backend
+  const [processing, setProcessing] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState(null); // { german, english, id }
+  const [myAudioUrl, setMyAudioUrl] = useState(""); // playback of the user's own voice
+
+  // Our custom hook from src/hooks/useRecorder.js
+  const recorder = useRecorder();
+
+  // Free the playback URL when it is replaced or the tab closes.
+  useEffect(() => {
+    return () => {
+      if (myAudioUrl) URL.revokeObjectURL(myAudioUrl);
+    };
+  }, [myAudioUrl]);
+
+  async function handleStop() {
+    const blob = await recorder.stop();
+    if (!blob || blob.size === 0) {
+      setError("Nothing was recorded. Please try again.");
+      return;
+    }
+
+    setMyAudioUrl(URL.createObjectURL(blob));
+    setProcessing(true);
+    setError("");
+    try {
+      const data = await practiceSpeaking(blob, engine);
+      if (!data.german) {
+        setResult(null);
+        setError("No speech was recognised. Speak clearly, close to the microphone.");
+      } else {
+        setResult({ ...data, id: Date.now() });
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setProcessing(false);
+    }
+  }
+
+  async function handleStart() {
+    setResult(null);
+    setError("");
+    setMyAudioUrl("");
+    await recorder.start();
+  }
+
+  // Auto-stop: this effect re-runs whenever `recorder.seconds` changes.
+  useEffect(() => {
+    if (recorder.isRecording && recorder.seconds >= MAX_SECONDS) {
+      handleStop();
+    }
+  }, [recorder.seconds]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // An engine is unavailable only if /health told us it failed to load.
+  function isUnavailable(id) {
+    return health !== null && health[id] === false;
+  }
+
+  return (
+    <section>
+      <h2>Speak</h2>
+      <p className="lead">
+        Press the microphone, say something in German, then press stop. We will write down what
+        we heard so you can check your pronunciation.
+      </p>
+
+      <div className="actions">
+        <label className="inline-field">
+          <span className="label">Speech engine</span>
+          <select
+            className="select"
+            value={engine}
+            onChange={(e) => setEngine(e.target.value)}
+            disabled={recorder.isRecording || processing}
+          >
+            {ENGINES.map((e) => (
+              <option key={e.id} value={e.id} disabled={isUnavailable(e.id)}>
+                {e.label}
+                {isUnavailable(e.id) ? " (not loaded)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="recorder">
+        {!recorder.isRecording ? (
+          <button className="mic" onClick={handleStart} disabled={processing} aria-label="Start recording">
+            ●
+          </button>
+        ) : (
+          <button className="mic recording" onClick={handleStop} aria-label="Stop recording">
+            ■
+          </button>
+        )}
+        <p className="recorder-status" aria-live="polite">
+          {recorder.isRecording
+            ? `Recording… ${recorder.seconds}s (max ${MAX_SECONDS}s)`
+            : processing
+            ? "Listening to your recording…"
+            : "Press the circle to start"}
+        </p>
+      </div>
+
+      {/* Errors from the microphone OR from the backend */}
+      {(recorder.error || error) && <p className="error">{recorder.error || error}</p>}
+
+      {myAudioUrl && (
+        <div className="my-audio">
+          <span className="label">Your recording</span>
+          {/* The browser's own audio player, with controls */}
+          <audio controls src={myAudioUrl} />
+        </div>
+      )}
+
+      {result && (
+        <>
+          <p className="hint">
+            Heard with <strong>{result.engine}</strong>. Fix any mistakes, then press Listen to hear
+            it said correctly.
+          </p>
+          <GermanCard key={result.id} initialGerman={result.german} initialEnglish={result.english} />
+        </>
+      )}
+    </section>
+  );
+}
+*********************************************
+How it works:
+We have 2 engines to pic from
+Options disabled when engine did not load
+Users own voice is kept to compare there pronunciation
+Stops if user exceeds 30 seconds
